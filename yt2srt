@@ -43,8 +43,9 @@ if [ ! -s "$audio" ]; then
     exit 1
 fi
 
+# Decode each window independently so repetitions cannot spread to later windows.
 mlx_whisper "$audio" --model mlx-community/whisper-small-mlx \
-    -f srt -o "$tmpdir" >&2
+    -f srt -o "$tmpdir" --condition-on-previous-text False >&2
 
 # mlx_whisper can exit successfully after skipping a failed transcription.
 filename=${audio##*/}
