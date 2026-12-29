@@ -1,0 +1,79 @@
+#!/bin/sh
+set -eu
+
+if [ "$#" -eq 0 ]; then
+    if ! url=$(pbpaste 2>/dev/null); then
+        echo "yt2srt: cannot read clipboard, pass a YouTube URL directly" >&2
+        exit 1
+    fi
+    url=$(printf '%s' "$url" | tr '\r\n' '  ' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
+    if ! printf '%s\n' "$url" | grep -Eiq '^https?://(((www|m|music)\.)?youtube\.com|youtu\.be)/[^[:space:]]+$'; then
+        echo "yt2srt: copy a single YouTube link to the clipboard and try again" >&2
+        exit 2
+    fi
+elif [ "$#" -eq 1 ] && [ -n "$1" ]; then
+    url=$1
+else
+    echo "Usage: ${0##*/} [youtube-url]" >&2
+    exit 2
+fi
+
+for cmd in realpath yt-dlp node ffmpeg mlx_whisper; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        echo "yt2srt: $cmd not found in PATH" >&2
+        exit 1
+    fi
+done
+
+script_path=$(realpath "$0")
+transcripts_dir="${script_path%/*}/transcripts"
+
+tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/yt2srt.XXXXXXXX")
+trap 'rm -rf "$tmpdir"' 0
+trap 'exit 1' HUP INT TERM
+
+audio=$(yt-dlp --ignore-config --js-runtimes node \
+    --no-playlist --playlist-end 1 -f bestaudio \
+    -P "$tmpdir" -o '%(id)s.%(ext)s' \
+    --print-to-file after_move:title "$tmpdir/title" \
+    --print after_move:filepath -- "$url")
+
+if [ ! -s "$audio" ]; then
+    echo "yt2srt: no audio downloaded" >&2
+    exit 1
+fi
+
+mlx_whisper "$audio" --model mlx-community/whisper-small-mlx \
+    -f srt -o "$tmpdir" >&2
+
+# mlx_whisper can exit successfully after skipping a failed transcription.
+filename=${audio##*/}
+srt=${filename%.*}.srt
+if [ ! -s "$tmpdir/$srt" ]; then
+    echo "yt2srt: Whisper produced no subtitles" >&2
+    exit 1
+fi
+
+slug=$(
+    export LC_ALL=en_US.UTF-8
+    tr '[:upper:]\n' '[:lower:] ' < "$tmpdir/title" |
+        sed -E 's/[^[:alnum:]]+/_/g; s/^_//; s/_$//'
+)
+slug=${slug:-video}
+
+# Reuse identical exports, but keep different transcripts with the same title.
+dir="$transcripts_dir/$slug"
+n=1
+while [ -e "$dir" ] || [ -L "$dir" ]; do
+    if [ ! -L "$dir" ] && cmp -s "$tmpdir/$srt" "$dir/transcript.srt"; then
+        printf '%s\n' "$dir/transcript.srt"
+        exit 0
+    fi
+    n=$((n + 1))
+    dir="$transcripts_dir/${slug}_$n"
+done
+
+mkdir -p "$transcripts_dir"
+mkdir "$dir"
+mv "$tmpdir/$srt" "$dir/transcript.srt"
+printf '%s\n' "$dir/transcript.srt"
